@@ -8,14 +8,25 @@ package async_test
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"testing"
+	"time"
 	"unsafe"
 
 	witAsync "go.bytecodealliance.org/pkg/wit/async"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
+
+// newSubtask returns the result of an async import call in status. If returns is
+// set, the subtask returns its result when it is cancelled.
+//
+//go:wasmimport testhost new-subtask
+func newSubtask(status uint32, returns bool) uint32
+
+//go:wasmimport testhost resolve-subtask
+func resolveSubtask(handle uint32)
 
 //go:wasmimport testhost new-future
 func newFuture() int32
@@ -105,5 +116,155 @@ func TestWeakObservationReachesYieldingTask(t *testing.T) {
 				witAsync.Yield()
 			}))
 		})
+	}
+}
+
+func TestSubtaskReturnsBeforeCancellation(t *testing.T) {
+	finish(t, witAsync.Run(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		call := newSubtask(witAsync.STATUS_STARTED, false)
+		go resolveSubtask(call >> 4)
+		status, err := witAsync.SubtaskWaitContext(ctx, call)
+		if status != witAsync.STATUS_RETURNED || err != nil {
+			t.Errorf("got status %d, error %v", status, err)
+		}
+	}))
+}
+
+func checkCancelled(t *testing.T, status uint32, err error, wantStatus uint32, wantConsumed bool, wantCause error) {
+	t.Helper()
+	if status != wantStatus {
+		t.Errorf("got status %d, want %d", status, wantStatus)
+	}
+	var cancelled *witAsync.CallCancelled
+	if !errors.As(err, &cancelled) {
+		t.Fatalf("got error %v, want a CallCancelled", err)
+	}
+	if cancelled.InputsConsumed != wantConsumed {
+		t.Errorf("got InputsConsumed %v, want %v", cancelled.InputsConsumed, wantConsumed)
+	}
+	if cancelled.Cause != wantCause {
+		t.Errorf("got cause %v, want %v", cancelled.Cause, wantCause)
+	}
+}
+
+var terminals = []struct {
+	name     string
+	status   uint32
+	returns  bool
+	resolved bool
+	terminal uint32
+	consumed bool
+}{
+	{"START_CANCELLED", witAsync.STATUS_STARTING, false, false, witAsync.STATUS_START_CANCELLED, false},
+	{"RETURN_CANCELLED", witAsync.STATUS_STARTED, false, false, witAsync.STATUS_RETURN_CANCELLED, true},
+	{"RETURNED in answer to the cancel", witAsync.STATUS_STARTED, true, false, witAsync.STATUS_RETURNED, true},
+	// The host has resolved the subtask but has not delivered its event.
+	{"RETURNED before the cancel", witAsync.STATUS_STARTED, false, true, witAsync.STATUS_RETURNED, true},
+}
+
+func TestCancellationDuringWait(t *testing.T) {
+	for _, tt := range terminals {
+		t.Run(tt.name, func(t *testing.T) {
+			finish(t, witAsync.Run(func() {
+				ctx, cancel := context.WithCancelCause(context.Background())
+				call := newSubtask(tt.status, tt.returns)
+				go func() {
+					if tt.resolved {
+						resolveSubtask(call >> 4)
+					}
+					cancel(errors.New("not reported"))
+				}()
+				status, err := witAsync.SubtaskWaitContext(ctx, call)
+				checkCancelled(t, status, err, tt.terminal, tt.consumed, context.Canceled)
+			}))
+		})
+	}
+}
+
+func TestCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tt := range terminals {
+		t.Run(tt.name, func(t *testing.T) {
+			finish(t, witAsync.Run(func() {
+				call := newSubtask(tt.status, tt.returns)
+				if tt.resolved {
+					resolveSubtask(call >> 4)
+				}
+				status, err := witAsync.SubtaskWaitContext(ctx, call)
+				checkCancelled(t, status, err, tt.terminal, tt.consumed, context.Canceled)
+			}))
+		})
+	}
+	t.Run("call that returned at once", func(t *testing.T) {
+		finish(t, witAsync.Run(func() {
+			status, err := witAsync.SubtaskWaitContext(ctx, witAsync.STATUS_RETURNED)
+			if status != witAsync.STATUS_RETURNED || err != nil {
+				t.Errorf("got status %d, error %v", status, err)
+			}
+		}))
+	})
+}
+
+func TestDeadline(t *testing.T) {
+	var ctx context.Context
+	code := witAsync.Run(func() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		call := newSubtask(witAsync.STATUS_STARTED, false)
+		status, err := witAsync.SubtaskWaitContext(ctx, call)
+		checkCancelled(t, status, err, witAsync.STATUS_RETURN_CANCELLED, true, context.DeadlineExceeded)
+	})
+	if ctx.Err() != nil {
+		t.Error("the context ended before the host reached the deadline")
+	}
+	finish(t, code)
+}
+
+func TestExitEndsPendingWeakRead(t *testing.T) {
+	for _, completed := range []bool{false, true} {
+		name := "future pending"
+		if completed {
+			name = "future completed but not delivered"
+		}
+		t.Run(name, func(t *testing.T) {
+			notified := false
+			code := witAsync.Run(func() {
+				future := newFuture()
+				witTypes.MakeFutureReader(futureVtable, future).ObserveWeak(func(witTypes.Unit) { notified = true })
+				if completed {
+					completeFuture(future)
+				}
+			})
+			if code != witAsync.CALLBACK_CODE_EXIT {
+				t.Errorf("got callback code %#x: the weak read kept the finished export alive", code)
+			}
+			finish(t, code)
+			if notified {
+				t.Error("the read that the exit cancelled was delivered")
+			}
+		})
+	}
+}
+
+func TestWeakReadKeepsUnfinishedExportAlive(t *testing.T) {
+	future := newFuture()
+	finished := false
+	code := witAsync.Run(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		witTypes.MakeFutureReader(futureVtable, future).ObserveWeak(func(witTypes.Unit) { cancel() })
+		<-ctx.Done()
+		finished = true
+	})
+	if code&0xF != witAsync.CALLBACK_CODE_WAIT {
+		t.Fatalf("got callback code %#x, want WAIT", code)
+	}
+	completeFuture(future)
+	finish(t, code)
+	if !finished {
+		t.Error("the export exited before its closure returned")
 	}
 }
