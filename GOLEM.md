@@ -1,7 +1,7 @@
 # Golem's fork of go.bytecodealliance.org/pkg
 
 This is [bytecodealliance/go-pkg](https://github.com/bytecodealliance/go-pkg)
-with two patches that [Golem](https://github.com/golemcloud/golem)'s Go SDK needs.
+with three patches that [Golem](https://github.com/golemcloud/golem)'s Go SDK needs.
 Its `go.mod` still declares `module go.bytecodealliance.org/pkg`; Go components
 built by the Golem CLI use it through
 
@@ -53,7 +53,33 @@ order of their domains in the runtime's domain list, so each idle transition
 walks the domains and the waits together, once. `wit/async/async_bench_test.go`
 measures both at 10, 100 and 1,000 waits or domains.
 
+## Patch 3: context cancellation and weak observation (`wit/async`, `wit/types`)
+
+`SubtaskWaitContext` waits for an async import's subtask until it returns or a
+`context.Context` ends. When the context ends first, it cancels the subtask,
+waits for its terminal status and drops it, so no call outlives its caller. The
+`CallCancelled` error tells whether the callee took the inputs. The status tells
+whether there is a late result to dispose of. The code that
+[Golem's wit-bindgen fork](https://github.com/golemcloud/wit-bindgen) generates
+for `cancellable_imports` calls it.
+
+`FutureReader.ObserveWeak` calls a function when a payload-free future completes.
+The pending read keeps an export alive until its closure returns, so the closure
+can wait for the future. It does not keep a finished export alive: the exit
+cancels the read, through the `CancelRead` intrinsic, and does not call the
+function. An ordinary `Read` would hold the export open until the future
+completes.
+
+The doc comments state the limits: which export can cancel a context, what the
+function must not do, and what a cancellation blocks.
+
+## Tests
+
+`just test` runs the tests of `wit/async` in Wasmtime against a fake of the
+canonical ABI's async built-ins, `internal/testhost`. It installs the pinned
+release of the Go toolchain fork first.
+
 ## Branches and tags
 
-`golem-v0.2` carries the patch on top of the upstream release it is based on.
+`golem-v0.2` carries the patches on top of the upstream release it is based on.
 Tags are `v<upstream>-golem.<n>`, e.g. `v0.2.3-golem.1`.

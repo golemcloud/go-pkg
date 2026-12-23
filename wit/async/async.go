@@ -286,6 +286,13 @@ func CurrentWeakOwner() WeakOwner {
 // ObserveWeak starts an observation only at its creating export's root.
 // cancel synchronously ends native buffer access; complete releases storage.
 // A terminal consumed by cancellation is not delivered to the observer.
+//
+// complete must not block or wait for a host call: it can run on the goroutine
+// that runs the task callback, and blocking that one crashes the program.
+//
+// A pending observation keeps the export alive until the export's closure
+// returns, even if nothing else can resume the closure. It does not keep an
+// export alive whose closure has returned.
 func ObserveWeak(owner WeakOwner, start func() (uint32, int32), cancel func() uint32, complete func(uint32, bool)) {
 	if owner.task == nil || owner.task != state || owner.task.closed || wasiGetContext() != nil {
 		panic("weak future observation requires its creating export root")
@@ -515,6 +522,14 @@ func SubtaskWait(status uint32) {
 // terminal status distinguishes cleanup of started calls from unconsumed inputs.
 // Only a terminal consumed by ordinary delivery reports success.
 // Cancellation returns CallCancelled, recording whether the host took inputs.
+//
+// ctx must be cancelled only from the export that waits. A cancellation from
+// another export resumes the wait inside that export's callback and leaves the
+// host with nothing that resumes the waiting export.
+//
+// The cancellation is synchronous: it blocks the whole component instance, with
+// all its goroutines, until the callee resolves the call. It deadlocks if the
+// callee first needs something from this instance, such as a stream read.
 func SubtaskWaitContext(ctx context.Context, status uint32) (uint32, error) {
 	if status&0xF == STATUS_RETURNED {
 		return STATUS_RETURNED, nil
@@ -558,6 +573,7 @@ func SubtaskWaitContext(ctx context.Context, status uint32) (uint32, error) {
 
 // CallCancelled reports cancellation of a native call. InputsConsumed is false
 // only when the call never started and its lowered inputs remain caller-owned.
+// Cause is the context's Err, not its context.Cause.
 type CallCancelled struct {
 	Cause          error
 	InputsConsumed bool

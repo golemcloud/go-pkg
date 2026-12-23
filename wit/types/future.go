@@ -60,7 +60,13 @@ func (self *FutureReader[T]) Read() T {
 }
 
 // ObserveWeak delivers a payload-free future while its creating export is live.
-// Quiescent cleanup synchronously cancels the read without notifying the guest.
+// A pending read keeps the export alive until the export's closure returns, even
+// if nothing else can resume the closure. When the export exits, it
+// synchronously cancels the read without calling notify.
+//
+// notify must not block or wait for a host call: it can run on the goroutine
+// that runs the task callback, and blocking that one crashes the program.
+//
 // Futures with payloads require result disposal and cannot be observed weakly.
 func (self *FutureReader[T]) ObserveWeak(notify func(T)) {
 	if self.vtable.CancelRead == nil {
