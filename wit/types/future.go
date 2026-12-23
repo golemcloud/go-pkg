@@ -60,8 +60,8 @@ func (self *FutureReader[T]) Read() T {
 }
 
 // ObserveWeak delivers a payload-free future while its creating export is live.
-// A pending read keeps the export alive until the export's closure returns, even
-// if nothing else can resume the closure. When the export exits, it
+// A pending read does not keep the export alive, unless the export's closure has
+// not returned and [FutureReader.KeepAlive] was called. When the export exits, it
 // synchronously cancels the read without calling notify.
 //
 // notify must not block or wait for a host call: it can run on the goroutine
@@ -98,6 +98,13 @@ func (self *FutureReader[T]) ObserveWeak(notify func(T)) {
 				panic("unexpected weak future result")
 			}
 		})
+}
+
+// KeepAlive makes a pending weak observation keep the export alive until the
+// export's closure returns. Call it before a goroutine waits for the outcome of
+// the observation; otherwise the export exits when nothing else can resume it.
+func (self *FutureReader[T]) KeepAlive() {
+	self.owner.KeepAlive()
 }
 
 // Notify the host that the FutureReader is no longer being used.

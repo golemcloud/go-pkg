@@ -64,10 +64,12 @@ whether there is a late result to dispose of. The code that
 for `cancellable_imports` calls it.
 
 `FutureReader.ObserveWeak` calls a function when a payload-free future completes.
-The pending read keeps an export alive until its closure returns, so the closure
-can wait for the future. It does not keep a finished export alive: the exit
-cancels the read, through the `CancelRead` intrinsic, and does not call the
-function. An ordinary `Read` would hold the export open until the future
+The pending read does not keep the export alive: the exit cancels the read,
+through the `CancelRead` intrinsic, and does not call the function. So an export
+whose goroutines all block still exits without a result, which the host reports.
+A closure that waits for the future calls `FutureReader.KeepAlive` first, and then
+the pending read keeps the export alive until the closure returns.
+`SubtaskWaitContext` reads `ctx.Done()` without this effect. An ordinary `Read` would hold the export open until the future
 completes.
 
 The doc comments state the limits: which export can cancel a context, what the

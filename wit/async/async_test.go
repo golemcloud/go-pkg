@@ -250,12 +250,14 @@ func TestExitEndsPendingWeakRead(t *testing.T) {
 	}
 }
 
-func TestWeakReadKeepsUnfinishedExportAlive(t *testing.T) {
+func TestAwaitedWeakReadKeepsUnfinishedExportAlive(t *testing.T) {
 	future := newFuture()
 	finished := false
 	code := witAsync.Run(func() {
 		ctx, cancel := context.WithCancel(context.Background())
-		witTypes.MakeFutureReader(futureVtable, future).ObserveWeak(func(witTypes.Unit) { cancel() })
+		reader := witTypes.MakeFutureReader(futureVtable, future)
+		reader.ObserveWeak(func(witTypes.Unit) { cancel() })
+		reader.KeepAlive()
 		<-ctx.Done()
 		finished = true
 	})
@@ -267,4 +269,52 @@ func TestWeakReadKeepsUnfinishedExportAlive(t *testing.T) {
 	if !finished {
 		t.Error("the export exited before its closure returned")
 	}
+}
+
+// A closure that blocks forever must exit without a result, which the host
+// reports, unless something can wait for the weak read.
+func TestWeakReadDoesNotHideDeadlock(t *testing.T) {
+	code := witAsync.Run(func() {
+		witTypes.MakeFutureReader(futureVtable, newFuture()).ObserveWeak(func(witTypes.Unit) {})
+		<-make(chan struct{})
+	})
+	if code != witAsync.CALLBACK_CODE_EXIT {
+		t.Fatalf("got callback code %#x, want EXIT", code)
+	}
+	finish(t, code)
+}
+
+// keepAliveContext keeps its export alive once something asks for Done.
+type keepAliveContext struct {
+	context.Context
+	keepAlive func()
+}
+
+func (c keepAliveContext) Done() <-chan struct{} {
+	c.keepAlive()
+	return c.Context.Done()
+}
+
+func TestSubtaskWaitDoesNotKeepWeakReadAlive(t *testing.T) {
+	var subtask uint32
+	code := witAsync.Run(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		reader := witTypes.MakeFutureReader(futureVtable, newFuture())
+		reader.ObserveWeak(func(witTypes.Unit) { cancel() })
+		status := newSubtask(witAsync.STATUS_STARTED, false)
+		subtask = status >> 4
+		if _, err := witAsync.SubtaskWaitContext(keepAliveContext{ctx, reader.KeepAlive}, status); err != nil {
+			t.Errorf("the subtask returned, but the wait failed: %v", err)
+		}
+		<-make(chan struct{})
+	})
+	if code&0xF != witAsync.CALLBACK_CODE_WAIT {
+		t.Fatalf("got callback code %#x, want WAIT for the subtask", code)
+	}
+	resolveSubtask(subtask)
+	code = resume(t, code)
+	if code != witAsync.CALLBACK_CODE_EXIT {
+		t.Fatalf("got callback code %#x: the finished subtask wait kept the export alive", code)
+	}
+	finish(t, code)
 }
