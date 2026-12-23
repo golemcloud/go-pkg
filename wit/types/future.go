@@ -24,6 +24,7 @@ type FutureVtable[T any] struct {
 type FutureReader[T any] struct {
 	vtable *FutureVtable[T]
 	handle *witRuntime.Handle
+	owner  witAsync.WeakOwner
 }
 
 // Blocks until the future completes and returns its value.
@@ -58,6 +59,54 @@ func (self *FutureReader[T]) Read() T {
 	}
 }
 
+// ObserveWeak delivers a payload-free future while its creating export is live.
+// A pending read does not keep the export alive, unless the export's closure has
+// not returned and [FutureReader.KeepAlive] was called. When the export exits, it
+// synchronously cancels the read without calling notify.
+//
+// notify must not block or wait for a host call: it can run on the goroutine
+// that runs the task callback, and blocking that one crashes the program.
+//
+// Futures with payloads require result disposal and cannot be observed weakly.
+func (self *FutureReader[T]) ObserveWeak(notify func(T)) {
+	if self.vtable.CancelRead == nil {
+		panic("future binding has no cancel-read intrinsic")
+	}
+	if self.vtable.Size != 0 {
+		panic("weak observation requires a payload-free future")
+	}
+	var handle int32
+	var pinner runtime.Pinner
+	witAsync.ObserveWeak(self.owner,
+		func() (uint32, int32) {
+			handle = self.handle.Take()
+			buffer := witRuntime.Allocate(&pinner, 0, uintptr(self.vtable.Align))
+			return self.vtable.Read(handle, buffer), handle
+		},
+		func() uint32 { return self.vtable.CancelRead(handle) },
+		func(code uint32, delivered bool) {
+			defer pinner.Unpin()
+			defer self.vtable.DropReadable(handle)
+			switch code & 0xF {
+			case witAsync.RETURN_CODE_COMPLETED:
+				if delivered {
+					var unit T
+					notify(unit)
+				}
+			case witAsync.RETURN_CODE_CANCELLED:
+			default:
+				panic("unexpected weak future result")
+			}
+		})
+}
+
+// KeepAlive makes a pending weak observation keep the export alive until the
+// export's closure returns. Call it before a goroutine waits for the outcome of
+// the observation; otherwise the export exits when nothing else can resume it.
+func (self *FutureReader[T]) KeepAlive() {
+	self.owner.KeepAlive()
+}
+
 // Notify the host that the FutureReader is no longer being used.
 func (self *FutureReader[T]) Drop() {
 	handle := self.handle.TakeOrNil()
@@ -76,7 +125,7 @@ func (self *FutureReader[T]) SetHandle(handle int32) {
 
 func MakeFutureReader[T any](vtable *FutureVtable[T], handleValue int32) *FutureReader[T] {
 	handle := witRuntime.MakeHandle(handleValue)
-	value := &FutureReader[T]{vtable, handle}
+	value := &FutureReader[T]{vtable, handle, witAsync.CurrentWeakOwner()}
 	runtime.AddCleanup(value, func(_ int) {
 		handleValue := handle.TakeOrNil()
 		if handleValue != 0 {
